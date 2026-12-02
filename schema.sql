@@ -17,7 +17,7 @@
 --   5. Branches          branches, branch_messages (derived from the message tree)
 --   6. Functions         rebuild_branches, rebuild_all_branches,
 --                        delete_message_subtree, delete_conversation
---   7. Import            staging tables + import_snapshot()
+--   7. Import            imports log, staging tables, begin_import(), import_snapshot()
 --
 -- CONVENTIONS
 --   - Every entity is a row in `nodes`. Type-specific data lives either in
@@ -385,32 +385,45 @@ end $$;
 -- no message nodes, authored_by edges or annotations of them are left behind.
 -- (Deleting only the conversation's node fails at commit: messages still reference it.)
 create function delete_conversation(conv bigint) returns int
-language sql as $$
-  with d as (
-    delete from nodes
-    where id = conv
-       or id in (select node_id from messages where conversation_id = conv)
-    returning 1
-  )
-  select count(*)::int from d;
-$$;
+language plpgsql as $$
+declare
+  n_deleted int;
+begin
+  if not exists (select 1 from conversations where node_id = conv) then
+    raise exception 'node % is not a conversation', conv;
+  end if;
+
+  delete from nodes
+  where (id = conv and type_id = 10)
+     or id in (select node_id from messages where conversation_id = conv);
+  get diagnostics n_deleted = row_count;
+  return n_deleted;
+end $$;
 
 -- =============================================================================
 -- 7. IMPORT
---    Exports are full snapshots. Load one into the staging tables and import it
---    in ONE transaction:
+--    Exports are full snapshots. Every import runs as ONE transaction:
 --
 --      begin;
---      truncate stage_conversations, stage_messages;  -- locks staging until commit
+--      select begin_import(1::smallint, '<sha256 of export file>',
+--                          <conversations in file>, <messages in file>,
+--                          '<export time, optional>');      -- returns import id
 --      copy stage_conversations from ...;
 --      copy stage_messages from ...;
---      select * from import_snapshot(1::smallint, <user person node>, <assistant person node>);
+--      select * from import_snapshot(<import id>, <user person node>, <assistant person node>);
 --      commit;
 --
---    TRUNCATE holds an ACCESS EXCLUSIVE lock on both staging tables until
---    commit, so concurrent imports wait for each other instead of mixing data.
---    import_snapshot() refuses to run if this transaction does not hold that
---    lock, and refuses an empty snapshot (it would soft-delete everything).
+--    Why this is safe:
+--      - begin_import() truncates staging itself, so staging holds exactly what
+--        this transaction loads afterwards; TRUNCATE's ACCESS EXCLUSIVE lock is
+--        held until commit, so concurrent imports wait instead of mixing data
+--      - import_snapshot() only accepts the latest import begun in the current
+--        transaction, and only if the staged row counts equal the counts the
+--        caller read from the export file (an incomplete load is refused)
+--      - staged messages must belong to a staged conversation (foreign key)
+--      - a snapshot older than the last finished import of the same source is
+--        refused, because it would soft-delete everything created since
+--      - an empty snapshot is refused (it would soft-delete everything)
 --
 --    Behaviour:
 --      - conversations are matched on (source_id, external_id), messages on
@@ -423,8 +436,24 @@ $$;
 --        edits and regenerations arrive as new messages, i.e. new branches
 --      - a message whose parent is not in the export becomes a root;
 --        a cycle in the export aborts the import with an error
---      - branches are rebuilt only for conversations with new messages
+--      - branches are rebuilt only for conversations with new messages; if only
+--        the active branch switched, just the is_active flags are updated
 -- =============================================================================
+
+create table imports (
+  id                     bigserial   primary key,
+  source_id              smallint    not null references sources,
+  file_sha256            text        not null,             -- identity of the export file
+  exported_at            timestamptz,                      -- snapshot time, if known
+  expected_conversations int         not null check (expected_conversations > 0),
+  expected_messages      int         not null check (expected_messages >= 0),
+  xact                   xid8        not null default pg_current_xact_id(),  -- transaction that owns staging
+  started_at             timestamptz not null default now(),
+  finished_at            timestamptz,
+  result                 jsonb                             -- counts returned by import_snapshot()
+);
+comment on table imports is
+  'Log of snapshot imports. A failed import rolls back and leaves no row.';
 
 create unlogged table stage_conversations (
   external_id  uuid primary key,
@@ -435,7 +464,7 @@ create unlogged table stage_conversations (
 comment on table stage_conversations is 'Import staging: conversations of one export snapshot.';
 
 create unlogged table stage_messages (
-  conversation_ext uuid not null,
+  conversation_ext uuid not null references stage_conversations,  -- no messages without their conversation
   external_id      uuid not null,
   parent_ext       uuid,                 -- parent message; unknown/skipped parent -> message becomes a root
   role             text not null,
@@ -445,7 +474,38 @@ create unlogged table stage_messages (
 );
 comment on table stage_messages is 'Import staging: messages of one export snapshot.';
 
-create function import_snapshot(src smallint, user_node bigint, assistant_node bigint)
+-- Start an import: claims and empties staging for this transaction, checks the
+-- snapshot order and records what the export file contains.
+create function begin_import(src             smallint,
+                             file_hash       text,
+                             n_conversations int,
+                             n_messages      int,
+                             snapshot_at     timestamptz default null)
+returns bigint
+language plpgsql as $$
+declare
+  last_snapshot timestamptz;
+  imp           bigint;
+begin
+  -- from here on staging belongs to this transaction (lock held until commit)
+  truncate stage_conversations, stage_messages;
+
+  select max(i.exported_at) into last_snapshot
+  from imports i
+  where i.source_id = src and i.finished_at is not null;
+
+  if snapshot_at is not null and last_snapshot is not null and snapshot_at < last_snapshot then
+    raise exception 'snapshot from % is older than the last import (%) and would soft-delete newer data',
+      snapshot_at, last_snapshot;
+  end if;
+
+  insert into imports (source_id, file_sha256, exported_at, expected_conversations, expected_messages)
+  values (src, file_hash, snapshot_at, n_conversations, n_messages)
+  returning id into imp;
+  return imp;
+end $$;
+
+create function import_snapshot(imp bigint, user_node bigint, assistant_node bigint)
 returns table (changed_conversations  int,
                new_messages           int,
                deleted_conversations  int,
@@ -454,6 +514,10 @@ returns table (changed_conversations  int,
                restored_messages      int)
 language plpgsql as $$
 declare
+  i         imports;
+  src       smallint;
+  staged_c  int;
+  staged_m  int;
   n_changed int;
   n_new     int;
   n_del_c   int;
@@ -463,24 +527,33 @@ declare
   cyclic    uuid;
 begin
   -- 0. guards ------------------------------------------------------------------
-  -- staging must be truncated and loaded in this transaction: only then does it
-  -- hold the lock that keeps other sessions out until commit
-  if (select count(distinct relation) from pg_locks
-      where locktype = 'relation' and pid = pg_backend_pid() and granted
-        and mode = 'AccessExclusiveLock'
-        and relation in ('stage_conversations'::regclass, 'stage_messages'::regclass)) < 2 then
-    raise exception 'truncate and load the staging tables in this transaction before calling import_snapshot()';
+  select * into i from imports where id = imp;
+  if not found then
+    raise exception 'unknown import %', imp;
   end if;
+  if i.finished_at is not null then
+    raise exception 'import % is already finished', imp;
+  end if;
+  -- begin_import() truncated staging in this transaction and still holds the lock;
+  -- a later begin_import() in the same transaction would have replaced the data
+  if i.xact <> pg_current_xact_id()
+     or imp <> (select max(id) from imports where xact = pg_current_xact_id()) then
+    raise exception 'import % was not begun in this transaction (begin_import, load staging and import_snapshot must run in one transaction)', imp;
+  end if;
+  src := i.source_id;
 
-  if not exists (select 1 from stage_conversations) then
-    raise exception 'staging is empty: refusing to mark every conversation of source % as deleted', src;
+  select count(*) into staged_c from stage_conversations;
+  select count(*) into staged_m from stage_messages;
+  if staged_c <> i.expected_conversations or staged_m <> i.expected_messages then
+    raise exception 'incomplete load: staged % conversations / % messages, export declares % / %',
+      staged_c, staged_m, i.expected_conversations, i.expected_messages;
   end if;
 
   -- freshly loaded and temporary tables have no planner statistics yet;
   -- without them the planner can pick nested loops over 100k-row tables
   analyze stage_conversations;
   analyze stage_messages;
-  drop table if exists pg_temp.changed, pg_temp.new_msgs;  -- second call in the same transaction
+  drop table if exists pg_temp.changed, pg_temp.new_msgs;
 
   -- 1. conversations to process ------------------------------------------------
   --    new, updated since the last import, or without a timestamp on either side
@@ -591,8 +664,8 @@ begin
     and exists (select 1 from stage_conversations s where s.external_id = c.external_id);
   get diagnostics n_res_c = row_count;
 
-  -- messages are checked for every conversation in the snapshot; those of
-  -- conversations missing from it keep their state (the conversation flag covers them)
+  -- messages are only reconciled for conversations present in the snapshot;
+  -- those of absent conversations keep their state (the conversation flag covers them)
   update messages m set deleted_in_source_at = now()
   from conversations c
   join stage_conversations sc on sc.external_id = c.external_id
@@ -606,15 +679,33 @@ begin
 
   update messages m set deleted_in_source_at = null
   from conversations c
-  join stage_messages s on s.conversation_ext = c.external_id
+  join stage_conversations sc on sc.external_id = c.external_id
+  join stage_messages s       on s.conversation_ext = sc.external_id
   where c.source_id = src
     and m.conversation_id = c.node_id
     and m.external_id = s.external_id
     and m.deleted_in_source_at is not null;
   get diagnostics n_res_m = row_count;
 
-  -- 5. branches are derived: rebuild only where messages were added ------------
-  perform rebuild_branches(array(select node_id from changed));
+  -- 5. branches: rebuild only where the tree grew; elsewhere only the active
+  --    branch may have switched, so just correct the flags (branch ids stay)
+  perform rebuild_branches(array(select distinct conversation_id from new_msgs));
+
+  update branches b
+  set is_active = coalesce(b.leaf_id = c.active_leaf, false)
+  from changed ch
+  join conversations c on c.node_id = ch.node_id
+  where b.conversation_id = ch.node_id
+    and not exists (select 1 from new_msgs n where n.conversation_id = ch.node_id)
+    and b.is_active is distinct from coalesce(b.leaf_id = c.active_leaf, false);
+
+  update imports
+  set finished_at = now(),
+      result = jsonb_build_object(
+        'changed_conversations', n_changed, 'new_messages', n_new,
+        'deleted_conversations', n_del_c, 'restored_conversations', n_res_c,
+        'deleted_messages', n_del_m, 'restored_messages', n_res_m)
+  where id = imp;
 
   return query select n_changed, n_new, n_del_c, n_res_c, n_del_m, n_res_m;
 end $$;

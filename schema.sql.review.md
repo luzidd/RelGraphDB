@@ -1,6 +1,6 @@
 ---
 reviewed_file: schema.sql
-sha256: c775dccaa945b694a11cd8647610458bc20b259ada07c8f6b0d5d2a576be2215
+sha256: 0ed4e3e877e6f830b596d6b03fb787ee26d8dc06d3315b40b67a718326ababb6
 scope: Static review of changes to the PostgreSQL graph schema and snapshot import
 verification: PostgreSQL execution and regression tests were not performed; PostgreSQL tools were unavailable in the review environment
 ---
@@ -9,38 +9,35 @@ verification: PostgreSQL execution and regression tests were not performed; Post
 
 The hash identifies the exact reviewed version of [`schema.sql`](schema.sql).
 Reassess line references and findings when the file changes.
-Claude reported passing tests and benchmarks for an earlier set of findings; those results were not independently verified here.
+Claude reported passing tests and benchmarks; those results were not independently verified here.
 
 ## Findings
 
-### High: Conversation deletion accepts unrelated node IDs
+### High: Older snapshots can bypass the ordering guard
 
-[`schema.sql:387`](schema.sql#L387), [`schema.sql:391`](schema.sql#L391)
+[`schema.sql:483`](schema.sql#L483), [`schema.sql:497`](schema.sql#L497)
 
-`delete_conversation()` deletes the node matching its argument without first checking that it is a conversation.
-Passing a person or note ID deletes that node and cascades to its edges.
-Validate that the argument identifies an existing conversation before deleting any nodes, and reject other IDs.
+The snapshot timestamp is optional, so an older export submitted without a timestamp passes the ordering check.
+Reconciling that export can soft-delete conversations created since it was captured.
+Require a trustworthy ordering value for destructive reconciliation, or require explicit authorization when ordering is unknown.
 
-### High: Staging locks do not prove a fresh snapshot was loaded
+### High: Row counts do not establish snapshot identity or completeness
 
-[`schema.sql:468`](schema.sql#L468), [`schema.sql:475`](schema.sql#L475)
+[`schema.sql:446`](schema.sql#L446), [`schema.sql:547`](schema.sql#L547)
 
-The guard checks for exclusive locks and a nonempty conversation staging table, but neither proves that both staging tables were truncated and loaded with a complete snapshot in the current transaction.
-A caller can acquire the locks while leaving stale or incomplete data in staging, causing reconciliation to mark records missing or restore incorrect records.
-Encapsulate staging and import in a controlled workflow that establishes snapshot identity and completeness; retain the locks to serialize concurrent imports.
+The import records a file hash but does not compare it with the loaded data.
+For example, loading a different export with the same conversation and message counts passes the guard and can reconcile against the wrong snapshot.
+Bind staged data to a verified manifest or digest, and document which completeness guarantees depend on the caller.
 
-### High: Orphan staged messages can restore absent records
+### Medium: Concurrent ordering depends on transaction isolation
 
-[`schema.sql:607`](schema.sql#L607)
+[`schema.sql:493`](schema.sql#L493)
 
-The message restoration query does not require the message's conversation to occur in `stage_conversations`.
-If `stage_messages` contains a row for a conversation absent from the snapshot, a previously deleted message in that conversation can be restored despite the conversation being absent.
-Validate that staged messages belong to staged conversations before reconciliation, and restrict restoration to conversations present in the snapshot.
+Under `REPEATABLE READ`, an import transaction can establish its snapshot before waiting for another import's staging lock.
+Its subsequent lookup may not see the import that just finished, allowing the ordering check to use stale history.
+Enforce a supported isolation level or use an ordering mechanism that detects concurrent changes, and test waiting imports at each supported isolation level.
 
-### Medium: Branches are rebuilt when no messages were added
+## Known limitation
 
-[`schema.sql:617`](schema.sql#L617)
-
-The import rebuilds branches for every conversation in `changed`, including conversations whose timestamp advanced without any new messages.
-This contradicts the documented behavior and unnecessarily changes derived branch IDs.
-Rebuild only conversations whose message tree or active-branch state requires it.
+Soft-deleted messages remain in the tree.
+If the export's active message has a soft-deleted child, the active message is not a leaf and no branch is marked active.
