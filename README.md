@@ -4,30 +4,31 @@ RelGraphDB is an experimental PostgreSQL schema for storing a heterogeneous know
 It combines relational constraints for structure with JSONB properties for types defined at runtime.
 The repository currently contains a SQL prototype, not a complete application or export parser.
 
-## The concept
+## Graph model
 
-Every entity has a row in `nodes` and a registered node type.
-Built-in types include people, notes, conversations, and messages; user-defined types can store flexible properties in JSONB.
-Notes, conversations, and messages also have extension tables with typed columns.
+- **Nodes:** Every entity has a row in `nodes` and a registered type.
+  Built-in types include people, notes, conversations, and messages; user-defined types can store flexible JSONB properties.
+  Notes, conversations, and messages also have extension tables with typed columns.
+- **Edges:** Relationships have registered types and permitted endpoint type combinations.
+  Foreign keys enforce endpoint types, and partial unique indexes enforce single-edge rules.
+  Use `add_edge()` to fill in the type information required by those constraints.
+- **Chat branches:** Messages form a parent-linked tree for edits and regenerations.
+  `branches` and `branch_messages` are derived paths through that tree.
+  Branch IDs change on rebuild, so attach lasting notes and relationships to messages or conversations instead.
 
-Relationships are rows in `edges`, governed by registered edge types and allowed endpoint type combinations.
-Foreign keys enforce endpoint types, and partial unique indexes enforce the configured single-edge rule.
-The `add_edge()` function fills in the redundant type information required by those constraints.
-JSON Schema documents can be stored in the type registries, but this prototype does not validate JSON properties against them.
-
-Messages form a parent-linked tree, representing edits and regenerations as branches.
-`branches` and `branch_messages` are derived root-to-leaf paths, rebuilt from that tree.
-Branch IDs change on rebuild, so attach lasting notes and relationships to messages or conversations instead.
+Type registries can store JSON Schema documents, but the prototype does not validate JSON properties against them.
 
 ## Snapshot imports
 
-The schema provides staging tables and `import_snapshot()` for full snapshots from a chat source.
-It matches conversations and messages by source IDs, creates new graph nodes, records authorship, marks missing records as deleted in the source, and rebuilds branches for changed conversations.
-The SQL comments describe the intended staging workflow; preparing export data and creating the person nodes are outside this repository.
-The import result reports `skipped_conversations`: these conversations were excluded from new-message discovery because their timestamps were not newer, so this count does not establish that they contain no new messages.
+The schema provides staging tables and `import_snapshot()` for complete snapshots from a chat source.
+The import matches conversations and messages by source IDs, creates graph nodes, records authorship, reconciles source deletions, and rebuilds affected branches.
+See the SQL comments for the staging workflow; preparing exports and creating person nodes are outside this repository.
 
-Import reconciliation, tree integrity, deletion behavior, and concurrent use have not been independently validated here.
-Treat this as a prototype and use disposable data until those behaviors are tested and reviewed.
+The result includes `skipped_conversations`: conversations excluded from new-message discovery because their timestamps were not newer.
+A skipped conversation may still contain new messages; the import did not check.
+
+**Prototype limitation:** Import reconciliation, tree integrity, deletion behavior, and concurrent use have not been independently validated here.
+Use disposable data until those behaviors are tested and reviewed.
 
 ## Try the schema
 
@@ -39,6 +40,9 @@ createdb relgraphdb_dev
 psql -v ON_ERROR_STOP=1 -d relgraphdb_dev -f schema/schema.sql
 ```
 
+## Tests and design notes
+
 The regression suite is in `tests/test_schema.py` and uses `staging_digest.py`.
 It creates and drops disposable databases and requires PostgreSQL, psycopg 3, and database creation privileges.
-There is no application yet.
+
+Open design directions for a knowledge-base frontend are recorded in [knowledge-base design proposals](docs/knowledge-base-proposals.md).
