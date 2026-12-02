@@ -35,7 +35,9 @@ Run it only against a new, disposable database: it creates tables and functions 
 
 ```sh
 createdb relgraphdb_dev
-psql -v ON_ERROR_STOP=1 -d relgraphdb_dev -f schema.sql
+psql -v ON_ERROR_STOP=1 -d relgraphdb_dev -f schema/schema.sql
 ```
 
-No automated tests or application are included yet.
+The regression suite is in `tests/test_schema.py` and uses `staging_manifest.py`.
+It currently terminates connections to and drops a fixed database named `schema_test`; do not run it on a server with data under that name.
+There is no application yet.
