@@ -1,6 +1,6 @@
 # Knowledge-base design proposals
 
-Status: proposals for discussion; none of these decisions has been made or implemented.
+Status: design discussion; the shared-content direction below is agreed but not implemented, and the remaining proposals are open.
 The current graph can store notes, JSON properties, typed links, and whole-message annotations.
 These proposals concern a potential knowledge-base frontend and its underlying graph model.
 
@@ -9,9 +9,19 @@ These proposals concern a potential knowledge-base frontend and its underlying g
 Currently, `notes` provides a title and body only for nodes of the built-in note type.
 Custom types can store properties in JSON, but cannot also use the `notes` extension row.
 
-Consider separating editable content from graph type so that a project, person, or book can have the same title and body editing experience as a note.
-Decide which entities can have content, whether content is optional, and how shared content relates to type-specific properties.
-This is the recommended first decision because it affects the editor and other features.
+Shared content should be a general capability, decoupled from the `note` type, so a project, person, or book can use the same content model.
+The `note` type remains a general-purpose node type.
+Use-case-specific node types may have their own optimized extension tables, independent of shared content.
+
+The shared content contract remains open: decide which entities can have content, whether it is optional, and whether a node can have more than one body.
+Also decide how titles and type-specific properties relate to shared content.
+
+### Imported message content
+
+Messages may benefit from the same content model, including shared search and annotation behavior, but moving their text into shared content is not yet decided.
+Imported message content is source-owned and currently treated as immutable by the importer, while note and custom-entity content may be user-editable.
+Any shared model must preserve that distinction and allow messages without text.
+Before deciding whether messages should reuse shared content, define the editing rules and whether the model can represent non-text message parts.
 
 ## Links in text and graph edges
 
