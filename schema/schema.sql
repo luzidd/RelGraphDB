@@ -270,11 +270,16 @@ alter table conversations
 
 -- =============================================================================
 -- 5. BRANCHES
---    A branch is one root-to-leaf path through a conversation's message tree,
---    stored as an ordered list of message ids. Branches show the conversation
---    as it exists in the source: soft-deleted messages are left out (they stay
---    in `messages`). Derived data: rebuilt when a conversation's tree changes,
---    so branch ids are NOT stable across such changes.
+--    A branch is a path through a conversation's message tree that ends at a
+--    leaf, stored as an ordered list of message ids. Branches show the
+--    conversation as it exists in the source: soft-deleted messages are never
+--    part of a branch (they stay in `messages`).
+--      - leaf: a live message without live children
+--      - start: the root, or the first live message below a soft-deleted
+--        ancestor (a deleted ancestor ends the branch; the same rule the import
+--        applies when a parent is missing from an export)
+--    Derived data: rebuilt when a conversation's tree changes, so branch ids are
+--    NOT stable across such changes.
 --    Attach notes and labels to messages or conversations, not to branches.
 -- =============================================================================
 
@@ -294,7 +299,7 @@ comment on table branches is
 
 create table branch_messages (
   branch_id  bigint not null references branches on delete cascade,
-  position   int    not null,                      -- 1 = root
+  position   int    not null,                      -- 1 = start of the branch (see above)
   message_id bigint not null references messages
              deferrable initially deferred,        -- checked at commit: subtree deletes remove the
                                                    -- branch via leaf cascade first; a plain NO ACTION
@@ -327,7 +332,9 @@ language sql as $$
     and not exists (select 1 from messages ch
                     where ch.parent_id = m.node_id and ch.deleted_in_source_at is null);
 
-  -- walk from each leaf up to the root; position = depth + 1 (root = 1).
+  -- walk from each leaf up through live ancestors; a soft-deleted ancestor ends
+  -- the branch (the live part below it starts at position 1, just like a message
+  -- whose parent is missing from an export becomes a root on import).
   -- Terminates because the tree is acyclic by constraint.
   insert into branch_messages (branch_id, position, message_id)
   with recursive walk as (
@@ -339,8 +346,9 @@ language sql as $$
     select w.branch_id, p.node_id, p.parent_id, p.depth
     from walk w
     join messages p on p.node_id = w.parent_id
+    where p.deleted_in_source_at is null
   )
-  select branch_id, depth + 1, node_id
+  select branch_id, depth - min(depth) over (partition by branch_id) + 1, node_id
   from walk;
 $$;
 
@@ -416,7 +424,7 @@ end $$;
 --      select begin_import(
 --        1::smallint,               -- source
 --        '<sha256 of export file>',  -- identity of the file (recorded)
---        '<manifest digest>',       -- digest of the rows the parser produced
+--        '<staging digest>',        -- digest of the rows the parser loads
 --        <conversations>, <messages>,
 --        '<export creation time>',  -- required unless reconcile => false
 --        true);                     -- reconcile: soft-delete/restore by presence
@@ -425,24 +433,27 @@ end $$;
 --      select * from import_snapshot(<import id>, <user person node>, <assistant person node>);
 --      commit;
 --
---    The manifest digest is computed by the parser over the exact rows it loads
+--    The staging digest is computed by the parser over the exact rows it loads
 --    into staging, with the algorithm of staging_digest() (reference
---    implementation: manifest_digest() in staging_manifest.py).
+--    implementation: staging_digest() in staging_digest.py).
 --
 --    What the database guarantees:
 --      - staging holds exactly the rows loaded in this transaction after
 --        begin_import() (it truncates staging and keeps the lock until commit;
 --        concurrent imports wait)
---      - those rows match the declared counts and manifest digest
+--      - those rows match the declared counts and staging digest
 --      - staged messages belong to staged conversations (foreign key)
 --      - a reconciling import is not older than the last reconciling import of
 --        the source, not older than any updated_at already stored, and not
 --        older than the data it contains itself
---      - without a known export time (reconcile => false) the import only adds
---        conversations and messages: it never soft-deletes or restores
+--      - without a known export time (reconcile => false) the import is
+--        additive: it inserts new conversations and messages, never soft-deletes
+--        or restores, and changes an existing conversation's title, updated_at
+--        or active leaf only if both its stored and its exported updated_at are
+--        known and the exported one is newer
 --
 --    What depends on the caller:
---      - that the manifest was derived from the file named by file_sha256
+--      - that the staged rows were derived from the file named by file_sha256
 --      - that snapshot_at is the export's creation time (not the download time)
 --      - that the export is a complete snapshot of the account
 --
@@ -466,7 +477,7 @@ create table imports (
   id                     bigserial   primary key,
   source_id              smallint    not null references sources,
   file_sha256            text        not null,             -- identity of the export file (caller-provided)
-  manifest_sha256        text        not null,             -- digest of the staged rows, verified by import_snapshot()
+  expected_digest        text        not null,             -- staging digest declared by the parser, verified by import_snapshot()
   exported_at            timestamptz,                      -- export creation time
   reconcile              boolean     not null,             -- false: additive import, no soft-delete/restore
   expected_conversations int         not null check (expected_conversations > 0),
@@ -500,8 +511,9 @@ create unlogged table stage_messages (
 comment on table stage_messages is 'Import staging: messages of one export snapshot.';
 
 -- Digest of everything in staging. The parser computes the same value over the
--- rows it loads (see staging_manifest.py), so a mix-up of exports is detected.
--- Lines (fields separated by TAB, absent values as empty strings):
+-- rows it loads (see staging_digest.py), so a mix-up of exports is detected.
+-- Lines (fields separated by TAB; NULL written as \N, which no encoded value
+-- can produce, so NULL and empty text differ):
 --   conversation: external_id, sha256(title), updated_at in epoch microseconds, current_node
 --   message:      conversation_ext, external_id, parent_ext, role,
 --                 sent_at in epoch microseconds, sha256(content)
@@ -515,9 +527,9 @@ language sql stable as $$
            coalesce((
              select string_agg(
                       c.external_id::text || E'\t' ||
-                      encode(sha256(convert_to(coalesce(c.title, ''), 'UTF8')), 'hex') || E'\t' ||
-                      coalesce((extract(epoch from c.updated_at) * 1000000)::bigint::text, '') || E'\t' ||
-                      coalesce(c.current_node::text, ''),
+                      coalesce(encode(sha256(convert_to(c.title, 'UTF8')), 'hex'), '\N') || E'\t' ||
+                      coalesce((extract(epoch from c.updated_at) * 1000000)::bigint::text, '\N') || E'\t' ||
+                      coalesce(c.current_node::text, '\N'),
                       E'\n' order by c.external_id)
              from stage_conversations c), '')
            || E'\n--\n' ||
@@ -525,10 +537,10 @@ language sql stable as $$
              select string_agg(
                       m.conversation_ext::text || E'\t' ||
                       m.external_id::text || E'\t' ||
-                      coalesce(m.parent_ext::text, '') || E'\t' ||
+                      coalesce(m.parent_ext::text, '\N') || E'\t' ||
                       m.role || E'\t' ||
-                      coalesce((extract(epoch from m.sent_at) * 1000000)::bigint::text, '') || E'\t' ||
-                      encode(sha256(convert_to(coalesce(m.content, ''), 'UTF8')), 'hex'),
+                      coalesce((extract(epoch from m.sent_at) * 1000000)::bigint::text, '\N') || E'\t' ||
+                      coalesce(encode(sha256(convert_to(m.content, 'UTF8')), 'hex'), '\N'),
                       E'\n' order by m.conversation_ext, m.external_id)
              from stage_messages m), ''),
          'UTF8')), 'hex');
@@ -551,7 +563,7 @@ end $$;
 -- snapshot order and records what the export contains.
 create function begin_import(src             smallint,
                              file_hash       text,
-                             manifest        text,
+                             digest          text,
                              n_conversations int,
                              n_messages      int,
                              snapshot_at     timestamptz,
@@ -592,9 +604,9 @@ begin
     end if;
   end if;
 
-  insert into imports (source_id, file_sha256, manifest_sha256, exported_at, reconcile,
+  insert into imports (source_id, file_sha256, expected_digest, exported_at, reconcile,
                        expected_conversations, expected_messages)
-  values (src, file_hash, manifest, snapshot_at, reconcile, n_conversations, n_messages)
+  values (src, file_hash, digest, snapshot_at, reconcile, n_conversations, n_messages)
   returning id into imp;
   return imp;
 end $$;
@@ -605,7 +617,8 @@ returns table (changed_conversations  int,
                deleted_conversations  int,
                restored_conversations int,
                deleted_messages       int,
-               restored_messages      int)
+               restored_messages      int,
+               skipped_conversations  int)
 language plpgsql as $$
 declare
   i          imports;
@@ -644,12 +657,12 @@ begin
   select count(*) into staged_c from stage_conversations;
   select count(*) into staged_m from stage_messages;
   if staged_c <> i.expected_conversations or staged_m <> i.expected_messages then
-    raise exception 'incomplete load: staged % conversations / % messages, manifest declares % / %',
+    raise exception 'incomplete load: staged % conversations / % messages, begin_import declared % / %',
       staged_c, staged_m, i.expected_conversations, i.expected_messages;
   end if;
 
-  if staging_digest() <> i.manifest_sha256 then
-    raise exception 'staged rows do not match the manifest digest of import %', imp;
+  if staging_digest() <> i.expected_digest then
+    raise exception 'staged rows do not match the digest declared for import %', imp;
   end if;
 
   -- the snapshot cannot be older than the data it contains
@@ -672,10 +685,18 @@ begin
   --    new, updated since the last import, or without a timestamp on either side
   --    (a missing timestamp can't prove "unchanged", so those are always processed;
   --    the ID matching below keeps that idempotent)
+  --    may_update: whether the export's title, updated_at and active leaf may
+  --    replace the stored ones. Always for new conversations and for reconciling
+  --    imports (whose snapshot is verified to be the newest); for additive imports
+  --    only where both timestamps are known and the exported one is newer.
   create temp table changed on commit drop as
   select s.*,
          coalesce(c.node_id, nextval('nodes_id_seq')) as node_id,
-         c.node_id is null as is_new
+         c.node_id is null as is_new,
+         (c.node_id is null
+          or i.reconcile
+          or (s.updated_at is not null and c.source_updated_at is not null
+              and s.updated_at > c.source_updated_at)) as may_update
   from stage_conversations s
   left join conversations c on c.source_id = src and c.external_id = s.external_id
   where c.node_id is null
@@ -694,7 +715,7 @@ begin
   update conversations c
   set title = ch.title, source_updated_at = ch.updated_at
   from changed ch
-  where c.node_id = ch.node_id and not ch.is_new;
+  where c.node_id = ch.node_id and not ch.is_new and ch.may_update;
 
   -- 2. new messages of those conversations ---------------------------------------
   create temp table new_msgs on commit drop as
@@ -758,11 +779,11 @@ begin
          case when role = 'user' then user_node else assistant_node end, 1
   from new_msgs;
 
-  -- 3. active leaf as in the export ---------------------------------------------
+  -- 3. active leaf as in the export (same update policy as above) ---------------
   update conversations c set active_leaf = m.node_id
   from changed ch
   join messages m on m.conversation_id = ch.node_id and m.external_id = ch.current_node
-  where c.node_id = ch.node_id;
+  where c.node_id = ch.node_id and ch.may_update;
 
   -- 4. presence: whole snapshot vs. stored state, both directions --------------
   --    only for reconciling imports (a known, verified snapshot order)
@@ -827,10 +848,11 @@ begin
       result = jsonb_build_object(
         'changed_conversations', n_changed, 'new_messages', n_new,
         'deleted_conversations', n_del_c, 'restored_conversations', n_res_c,
-        'deleted_messages', n_del_m, 'restored_messages', n_res_m)
+        'deleted_messages', n_del_m, 'restored_messages', n_res_m,
+        'skipped_conversations', staged_c - n_changed)
   where id = imp;
 
-  return query select n_changed, n_new, n_del_c, n_res_c, n_del_m, n_res_m;
+  return query select n_changed, n_new, n_del_c, n_res_c, n_del_m, n_res_m, staged_c - n_changed;
 end $$;
 
 commit;

@@ -1,7 +1,7 @@
 ---
 reviewed_file: schema.sql
-sha256: 336325f1d16a7f5be8ef717991ee14d32693379d30da83867b87956230d6a487
-scope: Static review of schema changes, staging manifest, and regression tests
+sha256: 9c39bf0a3f59818a404d8575fbaef8795db3de5013721a8eb142d486b5be9173
+scope: Static review of schema changes, staging digest, and regression tests
 verification: PostgreSQL execution and regression tests were not performed; PostgreSQL tools and psycopg were unavailable in the review environment
 ---
 
@@ -13,40 +13,24 @@ Claude reported passing tests and benchmarks; those results were not independent
 
 ## Findings
 
-### High: Test suite can destroy an existing database
+### Source-dependent assumption: timestamps identify conversations with new messages
 
-[`tests/test_schema.py:21`](../tests/test_schema.py#L21), [`tests/test_schema.py:34`](../tests/test_schema.py#L34)
+[`schema.sql:702`](schema.sql#L702), [`schema.sql:728`](schema.sql#L728)
 
-The suite uses the fixed database name `schema_test`, terminates its connections, and drops it without confirmation.
-Running the suite on a server with an unrelated database of that name can destroy its contents.
-Create a uniquely named disposable database and drop only the database created by that test run.
+New messages are imported only for conversations selected into `changed`.
+If a source can add messages without advancing a conversation's non-null timestamp, those messages can be skipped.
+The import now reports the count of conversations excluded from new-message discovery, but cannot establish whether those conversations contain new messages.
+Verify this timestamp assumption for each source.
 
-### High: Branches can still include deleted messages
+### Medium: Concurrency tests can pass when the worker never finishes
 
-[`schema.sql:341`](schema.sql#L341)
+[`tests/test_schema.py:609`](../tests/test_schema.py#L609), [`tests/test_schema.py:611`](../tests/test_schema.py#L611)
 
-Leaf selection excludes deleted messages, but the recursive walk includes every ancestor.
-If a middle message is deleted while its child remains present, the deleted message still appears in the branch.
-Define how a live descendant connects across a deleted ancestor, implement that policy in the walk, and test this case.
-
-### High: Additive imports can overwrite existing conversation state
-
-[`schema.sql:694`](schema.sql#L694), [`schema.sql:762`](schema.sql#L762)
-
-Additive mode skips deletion and restoration, but still updates titles, timestamps, and active leaves before checking `reconcile`.
-With a missing stored timestamp, an older unordered export can replace current conversation state.
-Restrict unordered imports to inserts, or define and enforce a safe update policy.
-
-### Medium: The manifest conflates NULL and empty text
-
-[`schema.sql:518`](schema.sql#L518), [`staging_manifest.py:30`](../staging_manifest.py#L30)
-
-A `NULL` title and an empty title produce the same digest; the same applies to message content.
-The title collision was confirmed in the Python implementation.
-Encode nullness explicitly in both implementations and add cross-language tests.
+After a timed join, an empty outcome is interpreted as the import being refused.
+If the worker remains blocked or exits before recording an outcome, the test can pass without verifying rejection.
+Fail explicitly if the worker is still alive or has not reported a result, and check the expected rejection reason.
 
 ## Verification
 
-The schema hash matches the reported hash.
-Python syntax checks and `git diff --check` passed.
-The PostgreSQL suite was not run; its fixed database name is destructive on a shared server.
+The schema hash identifies this version, including the subsequent skipped-conversation count change.
+PostgreSQL execution and the regression suite were not run.

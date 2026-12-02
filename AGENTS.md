@@ -2,7 +2,7 @@
 
 This repository contains an experimental PostgreSQL property-graph schema with chat snapshot import.
 `schema/schema.sql` is the current source of truth; there is no application, importer, or migration framework yet.
-The regression suite is in `tests/test_schema.py`; it currently drops a fixed database named `schema_test`, so do not run it on a server with data under that name.
+The regression suite is in `tests/test_schema.py` and creates disposable databases.
 
 ## Working on the schema
 

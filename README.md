@@ -24,6 +24,7 @@ Branch IDs change on rebuild, so attach lasting notes and relationships to messa
 The schema provides staging tables and `import_snapshot()` for full snapshots from a chat source.
 It matches conversations and messages by source IDs, creates new graph nodes, records authorship, marks missing records as deleted in the source, and rebuilds branches for changed conversations.
 The SQL comments describe the intended staging workflow; preparing export data and creating the person nodes are outside this repository.
+The import result reports `skipped_conversations`: these conversations were excluded from new-message discovery because their timestamps were not newer, so this count does not establish that they contain no new messages.
 
 Import reconciliation, tree integrity, deletion behavior, and concurrent use have not been independently validated here.
 Treat this as a prototype and use disposable data until those behaviors are tested and reviewed.
@@ -38,6 +39,6 @@ createdb relgraphdb_dev
 psql -v ON_ERROR_STOP=1 -d relgraphdb_dev -f schema/schema.sql
 ```
 
-The regression suite is in `tests/test_schema.py` and uses `staging_manifest.py`.
-It currently terminates connections to and drops a fixed database named `schema_test`; do not run it on a server with data under that name.
+The regression suite is in `tests/test_schema.py` and uses `staging_digest.py`.
+It creates and drops disposable databases and requires PostgreSQL, psycopg 3, and database creation privileges.
 There is no application yet.

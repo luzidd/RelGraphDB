@@ -2,40 +2,65 @@
 
 Requires PostgreSQL 15+ and psycopg 3 (pip install "psycopg[binary]").
 Connection settings come from the usual PG* environment variables
-(PGHOST, PGPORT, PGUSER, PGPASSWORD). The suite creates and drops the
-database "schema_test" and needs CREATEDB rights.
+(PGHOST, PGPORT, PGUSER, PGPASSWORD). The suite needs CREATEDB rights. It
+creates its own databases with random names (schema_test_<random>_<n>) and
+only ever drops databases it created itself in the same run.
 
 Usage:
   python3 tests/test_schema.py schema/schema.sql            # all tests
   python3 tests/test_schema.py schema/schema.sql --perf     # plus a 100k-message import timing
 """
-import os, random, sys, threading, time, uuid
+import atexit, os, random, secrets, sys, threading, time, uuid
 from datetime import datetime, timedelta, timezone
 
 import psycopg
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-from staging_manifest import manifest_digest
+from staging_digest import staging_digest
 
 SCHEMA = sys.argv[1]
-TEST_DB = "schema_test"
+RUN_ID = secrets.token_hex(4)
+created_dbs = []          # databases created by this run; the only ones it may drop
+current_db = None
+open_conns = []
 T0 = datetime(2026, 1, 1, tzinfo=timezone.utc)
 U = lambda: str(uuid.uuid4())
 results = []
 
 
 # --- harness -------------------------------------------------------------------
-def connect(db=TEST_DB, **kw):
-    return psycopg.connect(dbname=db, **kw)
+def connect(db=None, **kw):
+    conn = psycopg.connect(dbname=db or current_db, **kw)
+    open_conns.append(conn)
+    return conn
+
+
+def drop_own_databases():
+    for conn in open_conns:
+        if not conn.closed:
+            conn.close()
+    open_conns.clear()
+    with psycopg.connect(dbname="postgres", autocommit=True) as admin:
+        for name in list(created_dbs):
+            assert name.startswith(f"schema_test_{RUN_ID}_")      # never anything else
+            admin.execute("select pg_terminate_backend(pid) from pg_stat_activity "
+                          "where datname = %s and pid <> pg_backend_pid()", (name,))
+            admin.execute(f'drop database if exists "{name}"')
+            created_dbs.remove(name)
+
+
+atexit.register(drop_own_databases)
 
 
 def fresh():
-    admin = connect("postgres", autocommit=True)
-    admin.execute("select pg_terminate_backend(pid) from pg_stat_activity "
-                  "where datname = %s and pid <> pg_backend_pid()", (TEST_DB,))
-    admin.execute(f"drop database if exists {TEST_DB}")
-    admin.execute(f"create database {TEST_DB}")
-    admin.close()
+    """A new, empty database for one test. CREATE DATABASE fails if the name
+    exists, so an existing database is never reused or dropped."""
+    global current_db
+    drop_own_databases()
+    current_db = f"schema_test_{RUN_ID}_{len(results)}"
+    with psycopg.connect(dbname="postgres", autocommit=True) as admin:
+        admin.execute(f'create database "{current_db}"')
+    created_dbs.append(current_db)
     c = connect()
     c.execute(open(SCHEMA).read())
     c.execute("insert into nodes (id, type_id) values (1, 1), (2, 1)")   # user, assistant
@@ -71,13 +96,13 @@ def rows(snap):
 AUTO = object()
 
 
-def begin(cur, conv_rows, msg_rows, *, snapshot_at=AUTO, reconcile=True, declared=None, manifest=None):
+def begin(cur, conv_rows, msg_rows, *, snapshot_at=AUTO, reconcile=True, declared=None, digest=None):
     if snapshot_at is AUTO:
         fresh.clock += timedelta(days=1)
         snapshot_at = fresh.clock
     nc, nm = declared or (len(conv_rows), len(msg_rows))
     return cur.execute("select begin_import(1::smallint, 'file-sha', %s, %s, %s, %s, %s)",
-                       (manifest or manifest_digest(conv_rows, msg_rows), nc, nm, snapshot_at, reconcile)
+                       (digest or staging_digest(conv_rows, msg_rows), nc, nm, snapshot_at, reconcile)
                        ).fetchone()[0]
 
 
@@ -156,8 +181,13 @@ def invariants(c, snap):
         "broken parent link in branch": "select count(*) from branch_messages a join branch_messages b "
                                         "on b.branch_id = a.branch_id and b.position = a.position + 1 "
                                         "join messages mb on mb.node_id = b.message_id where mb.parent_id is distinct from a.message_id",
-        "position <> depth + 1": "select count(*) from branch_messages bm join messages m on m.node_id = bm.message_id "
-                                 "where bm.position <> m.depth + 1",
+        "position not consecutive in depth": "select count(*) from branch_messages a join branch_messages b "
+                                             "on b.branch_id = a.branch_id and b.position = a.position + 1 "
+                                             "join messages ma on ma.node_id = a.message_id join messages mb on mb.node_id = b.message_id "
+                                             "where mb.depth <> ma.depth + 1",
+        "branch starts below a live parent": "select count(*) from branch_messages bm join messages m on m.node_id = bm.message_id "
+                                            "left join messages p on p.node_id = m.parent_id "
+                                            "where bm.position = 1 and p.node_id is not null and p.deleted_in_source_at is null",
         "live leaves <> branches": "select abs((select count(*) from messages m where m.deleted_in_source_at is null "
                                    "and not exists (select 1 from messages ch where ch.parent_id = m.node_id "
                                    "and ch.deleted_in_source_at is null)) - (select count(*) from branches))",
@@ -202,8 +232,21 @@ def _():
     r1 = load(c, snap1); problems += invariants(c, snap1)
     r2 = load(c, snap2); problems += invariants(c, snap2)
     r3 = load(c, snap2); problems += invariants(c, snap2)
-    ok = not problems and r3 == (0, 0, 0, 0, 0, 0) and r2[2] == 1
+    ok = not problems and r3 == (0, 0, 0, 0, 0, 0, len(snap2)) and r2[2] == 1
     return ok, f"{r1} -> {r2} -> {r3}" + (f"; {problems[:3]}" if problems else "")
+
+
+@test("A2 reports conversations skipped by timestamp")
+def _():
+    c = fresh(); a, b = conv(), conv()
+    load(c, [a, b])
+    extra = dict(id=U(), parent=a["current"], role="user", t=T0, content="new")
+    result = load(c, [dict(a, msgs=a["msgs"] + [extra]),
+                      dict(b, updated=T0 + timedelta(days=1))],
+                  snapshot_at=None, reconcile=False)
+    logged = q(c, "select (result->>'skipped_conversations')::int from imports order by id desc limit 1")
+    absent = q(c, "select count(*) from messages where external_id = %s", extra["id"]) == 0
+    return result[6] == 1 and logged == 1 and absent, f"result {result[6]}, log {logged}"
 
 
 # --- B. graph constraints ----------------------------------------------------------------
@@ -504,7 +547,7 @@ def _():
     return refused(c, lambda: load(c, [conv(updated=T0 + timedelta(days=5))], snapshot_at=T0 + timedelta(days=1)))
 
 
-@test("E6 different export with the same counts refused (manifest digest)")
+@test("E6 different export with the same counts refused (staging digest)")
 def _():
     c = fresh(); a, b = conv(), conv()
     load(c, [a, b])
@@ -520,7 +563,7 @@ def _():
     return r[0] and q(c, "select count(*) from conversations where deleted_in_source_at is not null") == 0, r[1]
 
 
-@test("E7 Python manifest_digest equals staging_digest() on tricky data")
+@test("E7 Python and SQL staging_digest agree on tricky data")
 def _():
     c = fresh()
     cid = U().upper()                                        # uppercase input must normalise
@@ -533,7 +576,7 @@ def _():
         copy(cur, conv_rows, msg_rows)
         db = cur.execute("select staging_digest()").fetchone()[0]
     c.rollback()
-    py = manifest_digest(conv_rows, msg_rows)
+    py = staging_digest(conv_rows, msg_rows)
     return db == py, f"db {db[:12]}… py {py[:12]}…"
 
 
@@ -619,11 +662,95 @@ if "--perf" in sys.argv:
                 n = U(); cv["msgs"].append(dict(id=n, parent=p, role="user", t=T0, content="new")); p = n
             cv.update(current=p, updated=cv["updated"] + timedelta(days=300))
         t = time.perf_counter(); r2 = load(c, snap); cont = time.perf_counter() - t
-        return r == (0, 0, 0, 0, 0, 0) and r2[1] == 120, \
+        return r == (0, 0, 0, 0, 0, 0, len(snap)) and r2[1] == 120, \
             f"first {first:.1f}s, unchanged {again:.1f}s, 20 continued {cont:.1f}s"
 
 
+# --- G. fourth review --------------------------------------------------------------------
+@test("G2 deleted middle message: never in a branch, live part below starts a new branch")
+def _():
+    c = fresh(); a = conv(4)                                # a0 -> a1 -> a2 -> a3
+    load(c, [a])
+    gap = dict(a, msgs=[m for m in a["msgs"] if m is not a["msgs"][1]], updated=T0 + timedelta(days=2))
+    load(c, [gap])                                          # a1 missing, a2/a3 still present
+    branches = sorted(
+        [r[0] for r in c.execute("select array_agg(m.external_id::text order by bm.position) from branch_messages bm "
+                                 "join messages m on m.node_id = bm.message_id group by bm.branch_id")])
+    ids = [m["id"] for m in a["msgs"]]
+    expected = sorted([[ids[0]], [ids[2], ids[3]]])
+    active = q(c, "select array_agg(m.external_id::text order by bm.position) from branches b "
+                  "join branch_messages bm on bm.branch_id = b.id join messages m on m.node_id = bm.message_id where b.is_active")
+    p1 = invariants(c, [gap])
+    load(c, [dict(a, updated=T0 + timedelta(days=3))])      # a1 back: one branch again
+    restored = [r[0] for r in c.execute("select array_agg(m.external_id::text order by bm.position) from branch_messages bm "
+                                        "join messages m on m.node_id = bm.message_id group by bm.branch_id")]
+    p2 = invariants(c, [a])
+    ok = branches == expected and active == [ids[2], ids[3]] and restored == [ids] and not p1 and not p2
+    return ok, f"{len(branches)} branches with gap, {len(restored)} after restore" + (f"; {(p1 + p2)[:2]}" if p1 or p2 else "")
+
+
+@test("G3 additive import never overwrites state it cannot order")
+def _():
+    c = fresh(); a = conv(4, updated=None, title="current")
+    load(c, [a])
+    older = dict(a, title="old", current=a["msgs"][1]["id"], msgs=a["msgs"][:2])
+    extra = dict(id=U(), parent=a["msgs"][0]["id"], role="assistant", t=T0, content="alt")
+    older["msgs"] = older["msgs"] + [extra]                 # also brings one new message
+    load(c, [older], snapshot_at=None, reconcile=False)
+    title, leaf = c.execute("select c.title, m.external_id::text from conversations c "
+                            "join messages m on m.node_id = c.active_leaf").fetchone()
+    inserted = q(c, "select count(*) from messages where external_id = %s", extra["id"])
+    return title == "current" and leaf == a["current"] and inserted == 1, \
+        f"title '{title}', active leaf kept: {leaf == a['current']}, new message inserted: {inserted}"
+
+
+@test("G3b additive import updates a conversation whose newer timestamp proves the order")
+def _():
+    c = fresh(); a = conv(4, updated=T0, title="old")
+    load(c, [a])
+    extra = dict(id=U(), parent=a["current"], role="user", t=T0, content="new")
+    newer = dict(a, title="new", updated=T0 + timedelta(days=1), current=extra["id"], msgs=a["msgs"] + [extra])
+    load(c, [newer], snapshot_at=None, reconcile=False)
+    title, leaf = c.execute("select c.title, m.external_id::text from conversations c "
+                            "join messages m on m.node_id = c.active_leaf").fetchone()
+    return title == "new" and leaf == extra["id"], f"title '{title}', leaf is new message: {leaf == extra['id']}"
+
+
+@test("G4 NULL and empty text give different digests, Python and SQL agree")
+def _():
+    c = fresh()
+    cid, mid = U(), U()
+    variants = {
+        "title null":    ([(cid, None, None, None)], []),
+        "title empty":   ([(cid, "", None, None)], []),
+        "content null":  ([(cid, "t", None, None)], [(cid, mid, None, "user", None, None)]),
+        "content empty": ([(cid, "t", None, None)], [(cid, mid, None, "user", None, "")]),
+    }
+    py, db = {}, {}
+    with c.cursor() as cur:
+        for name, (cr, mr) in variants.items():
+            cur.execute("truncate stage_conversations, stage_messages")
+            copy(cur, cr, mr)
+            db[name] = cur.execute("select staging_digest()").fetchone()[0]
+            py[name] = staging_digest(cr, mr)
+    c.rollback()
+    agree = py == db
+    distinct = py["title null"] != py["title empty"] and py["content null"] != py["content empty"]
+    return agree and distinct, f"python == sql: {agree}, null != empty: {distinct}"
+
+
+# --- run-level check: the suite never touches databases it did not create ----------------
+SENTINEL = "schema_test"
+with psycopg.connect(dbname="postgres", autocommit=True) as admin:
+    sentinel_existed = admin.execute("select 1 from pg_database where datname = %s", (SENTINEL,)).fetchone()
+drop_own_databases()
+with psycopg.connect(dbname="postgres", autocommit=True) as admin:
+    survived = admin.execute("select 1 from pg_database where datname = %s", (SENTINEL,)).fetchone()
+    leftovers = [r[0] for r in admin.execute("select datname from pg_database where datname like %s",
+                                             (f"schema_test_{RUN_ID}_%",))]
+
 passed = sum(ok for _, ok in results)
-print(f"\n{passed}/{len(results)} passed")
-connect("postgres", autocommit=True).execute(f"drop database if exists {TEST_DB}")
-sys.exit(0 if passed == len(results) else 1)
+print(f"\n{passed}/{len(results)} passed"
+      + (f"; database '{SENTINEL}' {'still exists' if survived else 'MISSING'}" if sentinel_existed else "")
+      + (f"; leftover test databases: {leftovers}" if leftovers else "; all test databases dropped"))
+sys.exit(0 if passed == len(results) and not leftovers and (survived or not sentinel_existed) else 1)
