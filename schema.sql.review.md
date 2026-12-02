@@ -1,52 +1,46 @@
 ---
 reviewed_file: schema.sql
-sha256: 93e281f6fffb4007550b1590ec44ebf2b9fc95fb045d470ba3716ee14a087420
-scope: Static review of the PostgreSQL graph schema and snapshot import
-verification: PostgreSQL execution and regression tests were not performed; psql was unavailable in the review environment
+sha256: c775dccaa945b694a11cd8647610458bc20b259ada07c8f6b0d5d2a576be2215
+scope: Static review of changes to the PostgreSQL graph schema and snapshot import
+verification: PostgreSQL execution and regression tests were not performed; PostgreSQL tools were unavailable in the review environment
 ---
 
 # Review of `schema.sql`
 
 The hash identifies the exact reviewed version of [`schema.sql`](schema.sql).
 Reassess line references and findings when the file changes.
+Claude reported passing tests and benchmarks for an earlier set of findings; those results were not independently verified here.
 
 ## Findings
 
-### High: Snapshot restoration fails
+### High: Conversation deletion accepts unrelated node IDs
 
-[`schema.sql:415`](schema.sql#L415), [`schema.sql:470`](schema.sql#L470)
+[`schema.sql:387`](schema.sql#L387), [`schema.sql:391`](schema.sql#L391)
 
-A conversation that disappears and later returns with an unchanged timestamp is excluded from `changed`, so its deletion marker remains set.
-Messages previously marked deleted are not restored when they reappear, even if their conversation is processed.
-Reconcile snapshot presence separately from the timestamp-based change detection and clear deletion markers for records that return.
+`delete_conversation()` deletes the node matching its argument without first checking that it is a conversation.
+Passing a person or note ID deletes that node and cascades to its edges.
+Validate that the argument identifies an existing conversation before deleting any nodes, and reject other IDs.
 
-### High: Missing timestamps prevent updates
+### High: Staging locks do not prove a fresh snapshot was loaded
 
-[`schema.sql:415`](schema.sql#L415)
+[`schema.sql:468`](schema.sql#L468), [`schema.sql:475`](schema.sql#L475)
 
-If either timestamp is `NULL`, the comparison does not select an existing conversation, so subsequent snapshots can be skipped indefinitely.
-Define an explicit null-timestamp policy and test repeated imports with missing timestamps.
+The guard checks for exclusive locks and a nonempty conversation staging table, but neither proves that both staging tables were truncated and loaded with a complete snapshot in the current transaction.
+A caller can acquire the locks while leaving stale or incomplete data in staging, causing reconciliation to mark records missing or restore incorrect records.
+Encapsulate staging and import in a controlled workflow that establishes snapshot identity and completeness; retain the locks to serialize concurrent imports.
 
-### High: Message trees lack integrity constraints
+### High: Orphan staged messages can restore absent records
 
-[`schema.sql:223`](schema.sql#L223), [`schema.sql:304`](schema.sql#L304)
+[`schema.sql:607`](schema.sql#L607)
 
-A message can reference a parent in another conversation, resulting in incorrect derived branches.
-Parent cycles are also possible and can make recursive walks run indefinitely.
-Enforce same-conversation parentage and reject cycles when creating or changing parent links.
+The message restoration query does not require the message's conversation to occur in `stage_conversations`.
+If `stage_messages` contains a row for a conversation absent from the snapshot, a previously deleted message in that conversation can be restored despite the conversation being absent.
+Validate that staged messages belong to staged conversations before reconciliation, and restrict restoration to conversations present in the snapshot.
 
-### High: Conversation deletion can leave orphan graph nodes
+### Medium: Branches are rebuilt when no messages were added
 
-[`schema.sql:222`](schema.sql#L222)
+[`schema.sql:617`](schema.sql#L617)
 
-Deleting a conversation cascades to its message extension rows, but not to the corresponding `nodes` rows.
-Those nodes and their graph edges can remain without their message data.
-Design the deletion operation to remove message nodes as well, and test the resulting cascades.
-
-### High: Shared staging makes concurrent imports unsafe
-
-[`schema.sql:376`](schema.sql#L376), [`schema.sql:464`](schema.sql#L464)
-
-The staging tables are shared across sessions, so overlapping staging and imports can overwrite or mix snapshots.
-A mismatched or incomplete snapshot can cause records to be incorrectly marked missing.
-Isolate staging per import or serialize the entire staging-and-import transaction.
+The import rebuilds branches for every conversation in `changed`, including conversations whose timestamp advanced without any new messages.
+This contradicts the documented behavior and unnecessarily changes derived branch IDs.
+Rebuild only conversations whose message tree or active-branch state requires it.

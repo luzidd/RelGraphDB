@@ -15,7 +15,8 @@
 --   3. Built-in types    seed rows for person, note, conversation, message
 --   4. Extension tables  notes, sources, conversations, messages
 --   5. Branches          branches, branch_messages (derived from the message tree)
---   6. Functions         rebuild_branches, rebuild_all_branches, delete_message_subtree
+--   6. Functions         rebuild_branches, rebuild_all_branches,
+--                        delete_message_subtree, delete_conversation
 --   7. Import            staging tables + import_snapshot()
 --
 -- CONVENTIONS
@@ -24,10 +25,14 @@
 --     that shares the node's id (1:1, for built-in types with typed columns).
 --   - Type ids below 1000 are built-in; user-defined types get ids from 1000 up.
 --   - Delete entities through `nodes`; cascades remove extension rows and edges.
+--     Conversations own message nodes: delete them with delete_conversation().
 --   - Structural, always-present, single-valued relations are FK columns
 --     (e.g. messages.parent_id). Optional or many-to-many relations are edges.
+--   - Rules are enforced declaratively wherever possible: redundant copies of
+--     a referenced value (node type, edge rules, parent depth) plus composite
+--     foreign keys, instead of triggers.
 --
--- Tested on PostgreSQL 16.
+-- Requires PostgreSQL 15+ (ON DELETE SET NULL with a column list). Tested on 16.
 -- =============================================================================
 
 begin;
@@ -213,34 +218,54 @@ create table conversations (
 );
 comment on table conversations is
   'Imported chat conversations. Soft-deleted (deleted_in_source_at) instead of removed, '
-  'so notes and edges attached to them survive.';
+  'so notes and edges attached to them survive. Hard delete: delete_conversation().';
 
 -- Messages ------------------------------------------------------------------------
+-- A tree per conversation via parent_id. Two guarantees are enforced by FKs:
+--   - a parent is always in the same conversation (conversation_id is part of the FK)
+--   - the tree has no cycles: every message stores its depth and a copy of its
+--     parent's depth; the FK checks the copy, the CHECK requires depth = parent + 1.
+--     Along a cycle the depth would have to grow forever, so no cycle can exist.
+-- Re-parenting a message therefore means recomputing the depth of its whole
+-- subtree in the same statement (exported messages are immutable, so the import never does this).
 create table messages (
   node_id              bigint      primary key,
   type_id              int         not null default 11 check (type_id = 11),
-  conversation_id      bigint      not null references conversations on delete cascade,
-  parent_id            bigint      references messages,  -- previous message; null = root (no cascade, see delete_message_subtree)
+  conversation_id      bigint      not null,
+  parent_id            bigint,                           -- previous message; null = root
+  depth                int         not null,             -- 0 = root
+  parent_depth         int,                              -- copy of the parent's depth
   external_id          uuid,                             -- message id in the source; null if the source has none
   role                 text        not null,             -- user / assistant / system / tool
   sent_at              timestamptz,
   content              text,
   deleted_in_source_at timestamptz,                      -- set when the message is missing from an export
   unique (conversation_id, external_id),                 -- re-import key (nulls never collide)
-  foreign key (node_id, type_id) references nodes (id, type_id) on delete cascade
+  unique (node_id, conversation_id),                     -- target for same-conversation FKs (active leaf, branches)
+  unique (node_id, conversation_id, depth),              -- target for the parent FK
+  foreign key (node_id, type_id) references nodes (id, type_id) on delete cascade,
+  -- no cascade: deleting a conversation must delete the message nodes too (delete_conversation);
+  -- deferred, so deleting conversation and message nodes in one statement passes
+  foreign key (conversation_id) references conversations deferrable initially deferred,
+  -- parent exists, is in the same conversation, and parent_depth is its real depth
+  foreign key (parent_id, conversation_id, parent_depth)
+    references messages (node_id, conversation_id, depth),
+  check (   (parent_id is null     and parent_depth is null     and depth = 0)
+         or (parent_id is not null and parent_depth is not null and depth = parent_depth + 1))
 );
 create index messages_parent    on messages (parent_id);                 -- tree walks, parent FK checks
 create index messages_conv_time on messages (conversation_id, sent_at);  -- chronological reads
 create index messages_fts       on messages                              -- full-text search
   using gin (to_tsvector('simple', coalesce(content, '')));
 comment on table messages is
-  'Chat messages as a tree via parent_id (branches occur through edits and regenerations). '
+  'Chat messages as an acyclic tree per conversation (branches occur through edits and regenerations). '
   'Full-text search: WHERE to_tsvector(''simple'', coalesce(content, '''')) @@ websearch_to_tsquery(''simple'', ...).';
 
+-- the active leaf must be a message of the same conversation
 alter table conversations
   add constraint conversations_active_leaf_fkey
-  foreign key (active_leaf) references messages
-  on delete set null deferrable initially deferred;
+  foreign key (active_leaf, node_id) references messages (node_id, conversation_id)
+  on delete set null (active_leaf) deferrable initially deferred;
 
 -- =============================================================================
 -- 5. BRANCHES
@@ -253,8 +278,10 @@ alter table conversations
 create table branches (
   id              bigserial primary key,
   conversation_id bigint    not null references conversations on delete cascade,
-  leaf_id         bigint    not null references messages on delete cascade,  -- deleting the leaf removes the branch
-  is_active       boolean   not null default false                          -- leaf = conversations.active_leaf
+  leaf_id         bigint    not null,
+  is_active       boolean   not null default false,  -- leaf = conversations.active_leaf
+  -- leaf belongs to the same conversation; deleting the leaf removes the branch
+  foreign key (leaf_id, conversation_id) references messages (node_id, conversation_id) on delete cascade
 );
 create index branches_conv on branches (conversation_id);
 create index branches_leaf on branches (leaf_id);
@@ -293,19 +320,20 @@ language sql as $$
   where m.conversation_id = any(convs)
     and not exists (select 1 from messages ch where ch.parent_id = m.node_id);
 
-  -- walk from each leaf up to the root, then number root-first
+  -- walk from each leaf up to the root; position = depth + 1 (root = 1).
+  -- Terminates because the tree is acyclic by constraint.
   insert into branch_messages (branch_id, position, message_id)
   with recursive walk as (
-    select b.id as branch_id, m.node_id, m.parent_id, 0 as depth
+    select b.id as branch_id, m.node_id, m.parent_id, m.depth
     from branches b
     join messages m on m.node_id = b.leaf_id
     where b.conversation_id = any(convs)
     union all
-    select w.branch_id, p.node_id, p.parent_id, w.depth + 1
+    select w.branch_id, p.node_id, p.parent_id, p.depth
     from walk w
     join messages p on p.node_id = w.parent_id
   )
-  select branch_id, max(depth) over (partition by branch_id) - depth + 1, node_id
+  select branch_id, depth + 1, node_id
   from walk;
 $$;
 
@@ -353,24 +381,49 @@ begin
   return n_deleted;
 end $$;
 
+-- Hard-delete a conversation with all its message nodes in one statement, so
+-- no message nodes, authored_by edges or annotations of them are left behind.
+-- (Deleting only the conversation's node fails at commit: messages still reference it.)
+create function delete_conversation(conv bigint) returns int
+language sql as $$
+  with d as (
+    delete from nodes
+    where id = conv
+       or id in (select node_id from messages where conversation_id = conv)
+    returning 1
+  )
+  select count(*)::int from d;
+$$;
+
 -- =============================================================================
 -- 7. IMPORT
---    Exports are full snapshots. Load one into the staging tables with COPY,
---    then call import_snapshot() in the same transaction:
+--    Exports are full snapshots. Load one into the staging tables and import it
+--    in ONE transaction:
 --
---      truncate stage_conversations, stage_messages;
+--      begin;
+--      truncate stage_conversations, stage_messages;  -- locks staging until commit
 --      copy stage_conversations from ...;
 --      copy stage_messages from ...;
 --      select * from import_snapshot(1::smallint, <user person node>, <assistant person node>);
+--      commit;
+--
+--    TRUNCATE holds an ACCESS EXCLUSIVE lock on both staging tables until
+--    commit, so concurrent imports wait for each other instead of mixing data.
+--    import_snapshot() refuses to run if this transaction does not hold that
+--    lock, and refuses an empty snapshot (it would soft-delete everything).
 --
 --    Behaviour:
 --      - conversations are matched on (source_id, external_id), messages on
 --        (conversation_id, external_id): nothing is imported twice
---      - conversations whose updated_at did not advance are skipped entirely
+--      - new messages are only looked for in conversations that are new, have a
+--        newer updated_at, or lack a timestamp on either side (always processed)
+--      - presence is reconciled for the whole snapshot, independent of updated_at:
+--        missing conversations/messages are soft-deleted, returning ones restored
 --      - existing messages are never changed (they are immutable in exports);
 --        edits and regenerations arrive as new messages, i.e. new branches
---      - anything missing from the snapshot is soft-deleted, not removed
---      - branches are rebuilt only for changed conversations
+--      - a message whose parent is not in the export becomes a root;
+--        a cycle in the export aborts the import with an error
+--      - branches are rebuilt only for conversations with new messages
 -- =============================================================================
 
 create unlogged table stage_conversations (
@@ -393,26 +446,56 @@ create unlogged table stage_messages (
 comment on table stage_messages is 'Import staging: messages of one export snapshot.';
 
 create function import_snapshot(src smallint, user_node bigint, assistant_node bigint)
-returns table (changed_conversations int, new_messages int, deleted_conversations int)
+returns table (changed_conversations  int,
+               new_messages           int,
+               deleted_conversations  int,
+               restored_conversations int,
+               deleted_messages       int,
+               restored_messages      int)
 language plpgsql as $$
 declare
   n_changed int;
   n_new     int;
-  n_deleted int;
+  n_del_c   int;
+  n_res_c   int;
+  n_del_m   int;
+  n_res_m   int;
+  cyclic    uuid;
 begin
+  -- 0. guards ------------------------------------------------------------------
+  -- staging must be truncated and loaded in this transaction: only then does it
+  -- hold the lock that keeps other sessions out until commit
+  if (select count(distinct relation) from pg_locks
+      where locktype = 'relation' and pid = pg_backend_pid() and granted
+        and mode = 'AccessExclusiveLock'
+        and relation in ('stage_conversations'::regclass, 'stage_messages'::regclass)) < 2 then
+    raise exception 'truncate and load the staging tables in this transaction before calling import_snapshot()';
+  end if;
+
+  if not exists (select 1 from stage_conversations) then
+    raise exception 'staging is empty: refusing to mark every conversation of source % as deleted', src;
+  end if;
+
   -- freshly loaded and temporary tables have no planner statistics yet;
   -- without them the planner can pick nested loops over 100k-row tables
   analyze stage_conversations;
   analyze stage_messages;
+  drop table if exists pg_temp.changed, pg_temp.new_msgs;  -- second call in the same transaction
 
-  -- 1. conversations that are new or updated since the last import
+  -- 1. conversations to process ------------------------------------------------
+  --    new, updated since the last import, or without a timestamp on either side
+  --    (a missing timestamp can't prove "unchanged", so those are always processed;
+  --    the ID matching below keeps that idempotent)
   create temp table changed on commit drop as
   select s.*,
          coalesce(c.node_id, nextval('nodes_id_seq')) as node_id,
          c.node_id is null as is_new
   from stage_conversations s
   left join conversations c on c.source_id = src and c.external_id = s.external_id
-  where c.node_id is null or s.updated_at > c.source_updated_at;
+  where c.node_id is null
+     or s.updated_at is null
+     or c.source_updated_at is null
+     or s.updated_at > c.source_updated_at;
   get diagnostics n_changed = row_count;
   analyze changed;
 
@@ -423,30 +506,65 @@ begin
   select node_id, src, external_id, title, updated_at from changed where is_new;
 
   update conversations c
-  set title = ch.title, source_updated_at = ch.updated_at, deleted_in_source_at = null
+  set title = ch.title, source_updated_at = ch.updated_at
   from changed ch
   where c.node_id = ch.node_id and not ch.is_new;
 
-  -- 2. messages of changed conversations that are not stored yet
+  -- 2. new messages of those conversations ---------------------------------------
   create temp table new_msgs on commit drop as
-  select sm.*, ch.node_id as conversation_id, nextval('nodes_id_seq') as node_id
+  select sm.*,
+         ch.node_id               as conversation_id,
+         nextval('nodes_id_seq')  as node_id,
+         null::bigint             as parent_id,
+         null::int                as depth
   from stage_messages sm
   join changed ch on ch.external_id = sm.conversation_ext
   where not exists (select 1 from messages m
                     where m.conversation_id = ch.node_id and m.external_id = sm.external_id);
   get diagnostics n_new = row_count;
+  create index on new_msgs (conversation_id, external_id);
   analyze new_msgs;
+
+  -- parent: another new message or a stored one, always in the same conversation;
+  -- a parent found in neither (e.g. a skipped empty root) makes the message a root
+  update new_msgs n
+  set parent_id = coalesce(
+        (select p.node_id from new_msgs p
+         where p.conversation_id = n.conversation_id and p.external_id = n.parent_ext),
+        (select m.node_id from messages m
+         where m.conversation_id = n.conversation_id and m.external_id = n.parent_ext))
+  where n.parent_ext is not null;
+  create index on new_msgs (parent_id);
+  analyze new_msgs;
+
+  -- depth: start at roots and at messages whose parent is already stored, then
+  -- walk down; every message is reached exactly once unless it sits in a cycle
+  with recursive d as (
+    select n.node_id, coalesce(m.depth + 1, 0) as depth
+    from new_msgs n
+    left join messages m on m.node_id = n.parent_id
+    where n.parent_id is null or m.node_id is not null
+    union all
+    select c.node_id, d.depth + 1
+    from d
+    join new_msgs c on c.parent_id = d.node_id
+  )
+  update new_msgs n set depth = d.depth from d where d.node_id = n.node_id;
+
+  select conversation_ext into cyclic from new_msgs where depth is null limit 1;
+  if cyclic is not null then
+    raise exception 'export contains a cycle in the message tree of conversation %', cyclic;
+  end if;
 
   insert into nodes (id, type_id, created_at)
   select node_id, 11, coalesce(sent_at, now()) from new_msgs;
 
-  -- parent is either another new message or one stored by an earlier import
-  insert into messages (node_id, conversation_id, parent_id, external_id, role, sent_at, content)
-  select n.node_id, n.conversation_id, coalesce(pn.node_id, pm.node_id),
-         n.external_id, n.role, n.sent_at, n.content
-  from new_msgs n
-  left join new_msgs pn on pn.conversation_id = n.conversation_id and pn.external_id = n.parent_ext
-  left join messages pm on pm.conversation_id = n.conversation_id and pm.external_id = n.parent_ext;
+  insert into messages (node_id, conversation_id, parent_id, depth, parent_depth,
+                        external_id, role, sent_at, content)
+  select node_id, conversation_id, parent_id, depth,
+         case when parent_id is not null then depth - 1 end,
+         external_id, role, sent_at, content
+  from new_msgs;
 
   -- authored_by (type 1): directed, single; message (11) -> person (1)
   insert into edges (type_id, type_directed, type_multiple, src, src_type, dst, dst_type)
@@ -454,30 +572,51 @@ begin
          case when role = 'user' then user_node else assistant_node end, 1
   from new_msgs;
 
-  -- 3. active leaf as in the export
+  -- 3. active leaf as in the export ---------------------------------------------
   update conversations c set active_leaf = m.node_id
   from changed ch
   join messages m on m.conversation_id = ch.node_id and m.external_id = ch.current_node
   where c.node_id = ch.node_id;
 
-  -- 4. soft-delete conversations and messages missing from the snapshot
+  -- 4. presence: whole snapshot vs. stored state, both directions --------------
   update conversations c set deleted_in_source_at = now()
   where c.source_id = src
     and c.deleted_in_source_at is null
     and not exists (select 1 from stage_conversations s where s.external_id = c.external_id);
-  get diagnostics n_deleted = row_count;
+  get diagnostics n_del_c = row_count;
 
+  update conversations c set deleted_in_source_at = null
+  where c.source_id = src
+    and c.deleted_in_source_at is not null
+    and exists (select 1 from stage_conversations s where s.external_id = c.external_id);
+  get diagnostics n_res_c = row_count;
+
+  -- messages are checked for every conversation in the snapshot; those of
+  -- conversations missing from it keep their state (the conversation flag covers them)
   update messages m set deleted_in_source_at = now()
-  from changed ch
-  where m.conversation_id = ch.node_id
+  from conversations c
+  join stage_conversations sc on sc.external_id = c.external_id
+  where c.source_id = src
+    and m.conversation_id = c.node_id
+    and m.external_id is not null
     and m.deleted_in_source_at is null
     and not exists (select 1 from stage_messages s
-                    where s.conversation_ext = ch.external_id and s.external_id = m.external_id);
+                    where s.conversation_ext = c.external_id and s.external_id = m.external_id);
+  get diagnostics n_del_m = row_count;
 
-  -- 5. branches are derived: rebuild only where something changed
+  update messages m set deleted_in_source_at = null
+  from conversations c
+  join stage_messages s on s.conversation_ext = c.external_id
+  where c.source_id = src
+    and m.conversation_id = c.node_id
+    and m.external_id = s.external_id
+    and m.deleted_in_source_at is not null;
+  get diagnostics n_res_m = row_count;
+
+  -- 5. branches are derived: rebuild only where messages were added ------------
   perform rebuild_branches(array(select node_id from changed));
 
-  return query select n_changed, n_new, n_deleted;
+  return query select n_changed, n_new, n_del_c, n_res_c, n_del_m, n_res_m;
 end $$;
 
 commit;
